@@ -1,11 +1,11 @@
 <?php
 /*
 Plugin Name: Course Certificate Generator
-Plugin URI: https://drafthorsestudio.com/plugins/
+Plugin URI: https://kcwebprogrammers.com/plugins/
 Description: Generate and email course completion certificates for custom post type "training".
-Version: 1.6 - Added admin settings page for role mappings and configuration
-Author: Adam Murray
-Author URI: https://drafthorsestudio.com/
+Version: 1.6.1 - Added custom email message and Reply-To fields
+Author: KC Web Programmers
+Author URI: https://kcwebprogrammers.com/
 License: GPL2
 */
 
@@ -26,6 +26,7 @@ function certificate_generator_get_settings() {
         'role_group_mappings' => array(),
         'taxonomy_for_filtering' => 'group',
         'enable_network_filtering' => true,
+        'default_email_message' => "Thank you for participating in {course_name}, hosted by the {course_center}.\nAttached is your certificate, awarded for attending the training.\nPlease keep this certificate for your records.\n\nIf you have any questions or require additional support, feel free to reach out to us.\nYou can contact your regional center that awarded your certificate or find them here: https://attcnetwork.org/find-your-center/",
     );
     
     $settings = get_option('certificate_generator_settings', $defaults);
@@ -213,11 +214,36 @@ function send_certificate_email($name, $email, $course_name, $course_id, $course
         $subject = 'Your Course Completion Certificate';
     }
 	
-	$message = "Thank you for participating in $course_name, hosted by the $course_center.<br/>";
-	$message .= "Attached is your certificate, awarded for attending the training.<br/>Please keep this certificate for your records.<br/><br/>If you have any questions or require additional support, feel free to reach out to us.<br/>";
-	$message .= "You can contact your regional center that awarded your certificate or <a href='https://attcnetwork.org/find-your-center/'>find them here</a>.";
+    // Get custom email message from training, or use site default
+    $custom_message = get_field('certificate_email_message', $course_id);
     
+    if (!empty($custom_message)) {
+        // Use training-specific message
+        $message = $custom_message;
+    } else {
+        // Use site-wide default message from settings
+        $settings = certificate_generator_get_settings();
+        $message = $settings['default_email_message'];
+    }
+    
+    // Replace placeholders in message
+    $message = str_replace('{course_name}', $course_name, $message);
+    $message = str_replace('{course_center}', $course_center, $message);
+    $message = str_replace('{attendee_name}', $name, $message);
+    
+    // Convert line breaks to HTML
+    $message = nl2br($message);
+    
+    // Set up headers
     $headers = array('Content-Type: text/html; charset=UTF-8');
+    
+    // Add Reply-To if specified (use the exact field name you specified)
+    $reply_to = get_field('certificate_reply-to_email_address', $course_id);
+    if (!empty($reply_to) && filter_var($reply_to, FILTER_VALIDATE_EMAIL)) {
+        $headers[] = 'Reply-To: ' . $reply_to;
+        error_log("Setting Reply-To header: " . $reply_to);
+    }
+    
     $attachments = array($pdf_path);
 
     error_log("Attempting to send email to: " . $email . " with subject: " . $subject);
@@ -381,7 +407,7 @@ function certificate_generator_admin_page_content() {
                 <?php
 
                 if (isset($_GET['debug']) && $_GET['debug'] == '1') {
-                    echo 'Current PublishPress roles: ';
+                    echo 'Current user roles/groups: ';
                     foreach ( $current_user_groups as $item ) {
                         echo $item . ', ';
                     }
@@ -939,6 +965,7 @@ function certificate_generator_settings_page_content() {
             'role_group_mappings' => $role_mappings,
             'taxonomy_for_filtering' => sanitize_text_field($_POST['taxonomy_for_filtering']),
             'enable_network_filtering' => isset($_POST['enable_network_filtering']),
+            'default_email_message' => wp_kses_post($_POST['default_email_message']),
         );
         
         error_log('Certificate Settings: Saving full settings array: ' . print_r($settings, true));
@@ -957,6 +984,7 @@ function certificate_generator_settings_page_content() {
     $role_mappings = $settings['role_group_mappings'];
     $selected_taxonomy = $settings['taxonomy_for_filtering'];
     $filtering_enabled = $settings['enable_network_filtering'];
+    $default_email_message = $settings['default_email_message'];
     
     // Get available taxonomies for 'training' post type
     $taxonomies = get_object_taxonomies('training', 'objects');
@@ -999,6 +1027,7 @@ function certificate_generator_settings_page_content() {
             
             <h2 class="nav-tab-wrapper">
                 <a href="#role-access" class="nav-tab nav-tab-active">Role & Access Control</a>
+                <a href="#email-settings" class="nav-tab">Email Settings</a>
             </h2>
             
             <div id="role-access" class="tab-content">
@@ -1022,13 +1051,17 @@ function certificate_generator_settings_page_content() {
                         </th>
                         <td>
                             <select name="taxonomy_for_filtering" id="taxonomy_for_filtering">
+                                <option value="">-- Select Taxonomy --</option>
                                 <?php foreach ($taxonomies as $taxonomy): ?>
                                     <option value="<?php echo esc_attr($taxonomy->name); ?>" <?php selected($selected_taxonomy, $taxonomy->name); ?>>
                                         <?php echo esc_html($taxonomy->label); ?> (<?php echo esc_html($taxonomy->name); ?>)
                                     </option>
                                 <?php endforeach; ?>
                             </select>
-                            <p class="description">Select which taxonomy to use for grouping trainings (typically "group").</p>
+                            <p class="description">
+                                Select which taxonomy to use for grouping trainings. 
+                                <strong>The "Maps to Taxonomy Term" options below will populate based on this selection.</strong>
+                            </p>
                         </td>
                     </tr>
                 </table>
@@ -1036,7 +1069,17 @@ function certificate_generator_settings_page_content() {
                 <hr>
                 
                 <h3>Role to Group Mappings</h3>
-                <p class="description">Map PublishPress roles/groups to taxonomy terms. Users with these roles will only see trainings tagged with their corresponding group term.</p>
+                <p class="description">
+                    Map user roles/groups to taxonomy terms. Users with these roles will only see trainings tagged with their corresponding group term.
+                    <br><strong>Important:</strong> Select a taxonomy above first - the term options below depend on your taxonomy selection.
+                    <br><em>Note: Works with both PublishPress groups and standard WordPress roles.</em>
+                </p>
+                
+                <?php if (empty($taxonomy_terms)): ?>
+                <div class="notice notice-warning inline" style="margin: 15px 0;">
+                    <p><strong>No taxonomy terms available.</strong> Please select a taxonomy in the dropdown above to see available terms for mapping.</p>
+                </div>
+                <?php endif; ?>
                 
                 <table class="wp-list-table widefat fixed striped" id="role-mappings-table">
                     <thead>
@@ -1092,6 +1135,34 @@ function certificate_generator_settings_page_content() {
                 </div>
             </div>
             
+            <div id="email-settings" class="tab-content" style="display: none;">
+                <h3>Default Email Message</h3>
+                <p class="description">This message will be used when sending certificates if the trainer hasn't specified a custom message for their training. Individual trainings can override this with their own message.</p>
+                
+                <table class="form-table">
+                    <tr>
+                        <th scope="row">
+                            <label for="default_email_message">Default Email Message</label>
+                        </th>
+                        <td>
+                            <textarea name="default_email_message" id="default_email_message" rows="10" class="large-text code"><?php echo esc_textarea($default_email_message); ?></textarea>
+                            <p class="description">
+                                <strong>Available placeholders:</strong><br>
+                                <code>{course_name}</code> - Training course title<br>
+                                <code>{course_center}</code> - Regional center name<br>
+                                <code>{attendee_name}</code> - Recipient's name<br>
+                                <br>
+                                <strong>Note:</strong> Line breaks will be automatically converted to HTML. Basic HTML tags are allowed.
+                            </p>
+                        </td>
+                    </tr>
+                </table>
+                
+                <div class="notice notice-info inline" style="margin-top: 20px;">
+                    <p><strong>Per-Training Customization:</strong> Trainers can override this message by filling in the "Certificate Email Message" field when editing a training post. They can also add a custom Reply-To email address.</p>
+                </div>
+            </div>
+            
             <?php submit_button('Save Settings'); ?>
         </form>
     </div>
@@ -1104,6 +1175,88 @@ function certificate_generator_settings_page_content() {
             return array('slug' => $term->slug, 'name' => $term->name);
         }, $taxonomy_terms)); ?>;
         
+        // Debug: Log initial state
+        console.log('Initial taxonomy terms count:', taxonomyTerms.length);
+        console.log('Initial taxonomy terms:', taxonomyTerms);
+        
+        // Check if we have terms on page load
+        if (taxonomyTerms.length === 0 && $('#taxonomy_for_filtering').val() !== '') {
+            console.warn('Taxonomy selected but no terms loaded. Attempting to reload...');
+            // Trigger a reload
+            $('#taxonomy_for_filtering').trigger('change');
+        }
+        
+        // Function to update all group dropdowns with current terms
+        function updateGroupDropdowns(preserveValues) {
+            $('select[name^="role_mappings"][name$="[group]"]').each(function() {
+                var currentValue = preserveValues ? $(this).val() : '';
+                var options = '<option value="">-- Select Group Term --</option>';
+                
+                if (taxonomyTerms.length === 0) {
+                    options += '<option value="" disabled>No terms available - select taxonomy above</option>';
+                } else {
+                    $.each(taxonomyTerms, function(i, term) {
+                        var selected = (currentValue === term.slug) ? ' selected' : '';
+                        options += '<option value="' + $('<div>').text(term.slug).html() + '"' + selected + '>' + 
+                                  $('<div>').text(term.name).html() + ' (' + 
+                                  $('<div>').text(term.slug).html() + ')</option>';
+                    });
+                }
+                
+                $(this).html(options);
+            });
+        }
+        
+        // Reload taxonomy terms when taxonomy selection changes
+        $('#taxonomy_for_filtering').on('change', function() {
+            var selectedTaxonomy = $(this).val();
+            
+            if (!selectedTaxonomy) {
+                // Clear terms if no taxonomy selected
+                taxonomyTerms = [];
+                updateGroupDropdowns(false);
+                return;
+            }
+            
+            // Show loading indicator
+            $('#role-mappings-table').css('opacity', '0.5');
+            
+            // Fetch terms for the selected taxonomy
+            $.post(ajaxurl, {
+                action: 'get_taxonomy_terms',
+                taxonomy: selectedTaxonomy
+            }, function(response) {
+                console.log('AJAX response:', response);
+                
+                if (response.success && response.data.terms) {
+                    // Update taxonomyTerms variable
+                    taxonomyTerms = response.data.terms;
+                    console.log('Loaded terms:', taxonomyTerms);
+                    
+                    // Update all existing group dropdowns
+                    updateGroupDropdowns(true);
+                    
+                    // Remove any existing warning
+                    $('.taxonomy-warning-notice').remove();
+                    
+                    // Show success message
+                    var notice = $('<div class="notice notice-success is-dismissible taxonomy-warning-notice" style="margin: 10px 0;"><p>Loaded ' + taxonomyTerms.length + ' terms from "' + selectedTaxonomy + '" taxonomy. You can now map roles to these terms.</p></div>');
+                    $('#role-mappings-table').before(notice);
+                    setTimeout(function() {
+                        notice.fadeOut(function() { $(this).remove(); });
+                    }, 5000);
+                } else {
+                    console.error('Error loading terms:', response);
+                    alert('Error loading taxonomy terms: ' + (response.data || 'Unknown error'));
+                }
+            }).fail(function(jqXHR, textStatus, errorThrown) {
+                console.error('AJAX failed:', textStatus, errorThrown);
+                alert('Failed to load taxonomy terms. Please try again. Error: ' + textStatus);
+            }).always(function() {
+                $('#role-mappings-table').css('opacity', '1');
+            });
+        });
+        
         // Function to create a new mapping row
         function createMappingRow() {
             var uniqueId = 'new_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
@@ -1115,11 +1268,15 @@ function certificate_generator_settings_page_content() {
             });
             
             var groupOptions = '<option value="">-- Select Group Term --</option>';
-            $.each(taxonomyTerms, function(i, term) {
-                groupOptions += '<option value="' + $('<div>').text(term.slug).html() + '">' + 
-                               $('<div>').text(term.name).html() + ' (' + 
-                               $('<div>').text(term.slug).html() + ')</option>';
-            });
+            if (taxonomyTerms.length === 0) {
+                groupOptions += '<option value="" disabled>No terms available - select taxonomy above</option>';
+            } else {
+                $.each(taxonomyTerms, function(i, term) {
+                    groupOptions += '<option value="' + $('<div>').text(term.slug).html() + '">' + 
+                                   $('<div>').text(term.name).html() + ' (' + 
+                                   $('<div>').text(term.slug).html() + ')</option>';
+                });
+            }
             
             var newRow = $('<tr class="mapping-row">' +
                 '<td>' +
@@ -1142,6 +1299,10 @@ function certificate_generator_settings_page_content() {
         
         // Add new mapping row
         $('#add-mapping').on('click', function() {
+            if (taxonomyTerms.length === 0) {
+                alert('Please select a taxonomy first to see available terms for mapping.');
+                return;
+            }
             var newRow = createMappingRow();
             $('#role-mappings-tbody').append(newRow);
         });
@@ -1621,6 +1782,44 @@ function handle_attendees_csv_upload() {
 // AJAX handler for getting course attendees
 add_action('wp_ajax_get_course_attendees', 'get_course_attendees_via_ajax');
 
+// AJAX handler to get taxonomy terms for settings page
+add_action('wp_ajax_get_taxonomy_terms', 'get_taxonomy_terms_via_ajax');
+
+function get_taxonomy_terms_via_ajax() {
+    // Check permissions
+    if (!current_user_can('manage_options')) {
+        wp_send_json_error('Insufficient permissions');
+        return;
+    }
+    
+    $taxonomy = isset($_POST['taxonomy']) ? sanitize_text_field($_POST['taxonomy']) : '';
+    
+    if (empty($taxonomy) || !taxonomy_exists($taxonomy)) {
+        wp_send_json_error('Invalid taxonomy');
+        return;
+    }
+    
+    $terms = get_terms(array(
+        'taxonomy' => $taxonomy,
+        'hide_empty' => false,
+    ));
+    
+    if (is_wp_error($terms)) {
+        wp_send_json_error('Error loading terms: ' . $terms->get_error_message());
+        return;
+    }
+    
+    $formatted_terms = array();
+    foreach ($terms as $term) {
+        $formatted_terms[] = array(
+            'slug' => $term->slug,
+            'name' => $term->name
+        );
+    }
+    
+    wp_send_json_success(array('terms' => $formatted_terms));
+}
+
 function get_course_attendees_via_ajax() {
     $course_id = intval($_POST['course_id']);
     $status_filter = isset($_POST['status_filter']) ? sanitize_text_field($_POST['status_filter']) : 'all';
@@ -1732,8 +1931,25 @@ function get_current_user_attc_groups( $user_id = null ) {
         return array();
     }
     
-    // Get user's groups using PublishPress hook
-    $user_groups = pp_get_groups_for_user( $user_id );
+    // Get user's groups/roles
+    $user_groups = array();
+    
+    if (function_exists('pp_get_groups_for_user')) {
+        // PublishPress is available - use it
+        $user_groups = pp_get_groups_for_user( $user_id );
+    } else {
+        // Fallback to WordPress roles
+        $user = get_userdata($user_id);
+        if ($user && !empty($user->roles)) {
+            // Convert WP roles to objects that match PublishPress structure
+            foreach ($user->roles as $role) {
+                $user_groups[] = (object) array(
+                    'metagroup_id' => $role,
+                    'label' => ucwords(str_replace('_', ' ', $role))
+                );
+            }
+        }
+    }
     
     if ( empty( $user_groups ) ) {
         return array();
