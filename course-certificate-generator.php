@@ -3,7 +3,7 @@
 Plugin Name: Course Certificate Generator
 Plugin URI: https://kcwebprogrammers.com/plugins/
 Description: Generate and email course completion certificates for custom post type "training".
-Version: 1.6.1 - Added custom email message and Reply-To fields
+Version: 1.7.9
 Author: KC Web Programmers
 Author URI: https://kcwebprogrammers.com/
 License: GPL2
@@ -41,11 +41,36 @@ function certificate_generator_get_role_mappings() {
     return $settings['role_group_mappings'];
 }
 
+// ACF Filter: Populate default email message from site settings
+add_filter('acf/load_value/name=certificate_email_message', 'populate_default_email_message', 10, 3);
+
+function populate_default_email_message($value, $post_id, $field) {
+    // Only populate if the field is empty (no custom message set yet)
+    if (empty($value) || $value === false) {
+        $settings = certificate_generator_get_settings();
+        $value = $settings['default_email_message'];
+    }
+    
+    return $value;
+}
+
 // Include FPDF library
 function course_certificate_include_fpdf() {
     require_once plugin_dir_path(__FILE__) . 'includes/fpdf.php';
 }
 add_action('plugins_loaded', 'course_certificate_include_fpdf');
+
+// Helper function to convert UTF-8 text to FPDF-compatible encoding
+// FPDF uses ISO-8859-1 (Latin-1) which supports most European diacritics
+function fpdf_encode_text($text) {
+    if (empty($text)) {
+        return $text;
+    }
+    
+    // Convert from UTF-8 to ISO-8859-1 (supports French, Spanish, Portuguese, etc. diacritics)
+    // Use transliteration for characters that don't exist in ISO-8859-1
+    return iconv('UTF-8', 'ISO-8859-1//TRANSLIT', $text);
+}
 
 // Generate PDF certificate
 function generate_course_certificate($name, $course_name, $course_id, $attendee_hours = '', $attendee_credentials = '', $attendee_ches = '') {
@@ -64,9 +89,28 @@ function generate_course_certificate($name, $course_name, $course_id, $attendee_
 
 	//get fields
 	$course_name = str_replace("&#8217;", "'", $course_name);
-    $page_width = 279.4;
-	$text_limit = 225;
-    $page_height = 215.9;
+    
+    // Decode HTML entities in name (handles &amp;, &quot;, etc.)
+    $name = html_entity_decode($name, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    
+    // Decode HTML entities in credentials for display
+    if (!empty($attendee_credentials)) {
+        $attendee_credentials = html_entity_decode($attendee_credentials, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+    
+    // Create a safe version of the name for file paths (remove problematic characters)
+    $safe_name = sanitize_file_name($name); // WordPress function - removes /, \, and other filesystem-unsafe chars
+    
+    // Page dimensions and margins
+    $page_width = 279.4;  // Letter size in landscape (11" = 279.4mm)
+    $page_height = 215.9; // Letter size in landscape (8.5" = 215.9mm)
+    $left_margin = 15;
+    $right_margin = 15;
+    
+    // Text width and centering calculations
+    $available_width = $page_width - $left_margin - $right_margin; // 249.4mm
+	$text_limit = 239.4;  // Slightly narrower than available width for safety
+    $centered_x = ($page_width - $text_limit) / 2; // 20mm - centers the text block
 
     $certificate_misc_text = get_field('certificate_misc_text', $course_id);
     $training_date = get_field('training_date', $course_id); // February 8, 2025
@@ -82,18 +126,24 @@ function generate_course_certificate($name, $course_name, $course_id, $attendee_
     $course_position = get_field('certificate_course_position', $course_id) ?: 128; // Default if not set
     $date_position = get_field('certificate_date_position', $course_id) ?: 138; // Default if not set
 
-    $credentials_position = get_field('certificate_credentials_position', $course_id) ?: 146; // Default if not set
+    $credentials_position = get_field('certificate_credentials_position', $course_id) ?: 146; // DEPRECATED: Credentials now shown inline with name
     $ches_position = get_field('certificate_ches_position', $course_id) ?: 153; // Default if not set
     $hours_position = get_field('certificate_hours_position', $course_id) ?: 160; // Default if not set
     $misc_text_position = get_field('certificate_misc_text_position', $course_id) ?: 180; // Default if not set
+    
+    // Get customizable hours field prefix (default to "CE Hours" if not set)
+    $hours_field_prefix = get_field('hours_field_prefix', $course_id);
+    if (empty($hours_field_prefix)) {
+        $hours_field_prefix = 'Hours'; // Default value
+    }
     
     $certificate_background = get_field('certificate_background', $course_id);
 
     course_certificate_include_fpdf();
     
     $pdf = new FPDF('L', 'mm', 'Letter');
-	$pdf->SetLeftMargin(15);
-	$pdf->SetRightMargin(15);
+	$pdf->SetLeftMargin($left_margin);
+	$pdf->SetRightMargin($right_margin);
     $pdf->AddPage();
 
     // FIXED: Better background image handling
@@ -137,32 +187,34 @@ function generate_course_certificate($name, $course_name, $course_id, $attendee_
 
     $pdf->SetFont('Arial', 'B', 24);
     $pdf->SetXY(0, $name_position);
-    $pdf->Cell($page_width, 0, $name, 0, 1, 'C');
+    // Include credentials with name if present (e.g., "John Smith, Ph.D.")
+    $name_with_credentials = $name;
+    if (!empty($attendee_credentials)) {
+        $name_with_credentials .= ', ' . $attendee_credentials;
+    }
+    // Convert to FPDF-compatible encoding (handles diacritics)
+    $pdf->Cell($page_width, 0, fpdf_encode_text($name_with_credentials), 0, 1, 'C');
 
     $pdf->SetFont('Arial', '', 16);
-    $pdf->SetXY(15, $course_position);  // This sets X to 15mm (respecting left margin)
-    //$pdf->Cell($page_width, 0, $course_name, 0, 1, 'C');
-    $pdf->MultiCell($text_limit, 6, !empty($course_name) ? $course_name : "", 0, 'C', false);
-
-    $pdf->SetXY(0, $credentials_position);
-    $pdf->SetFont('Arial', '', 16);
-    $pdf->Cell($page_width, 0, $attendee_credentials, 0, 1, 'C');
+    // Use calculated centered X position for proper MultiCell centering
+    $pdf->SetXY($centered_x, $course_position);
+    $pdf->MultiCell($text_limit, 6, !empty($course_name) ? fpdf_encode_text($course_name) : "", 0, 'C', false);
 
     $pdf->SetXY(0, $ches_position);
     $pdf->SetFont('Arial', '', 16);
-    $pdf->Cell($page_width, 0, !empty($attendee_ches) ? "CHES #: ".$attendee_ches : "", 0, 1, 'C');
+    $pdf->Cell($page_width, 0, !empty($attendee_ches) ? fpdf_encode_text("CHES #: ".$attendee_ches) : "", 0, 1, 'C');
 
     $pdf->SetXY(0, $hours_position);
     $pdf->SetFont('Arial', '', 16);
-    $pdf->Cell($page_width, 0, !empty($attendee_hours) ? "CE Hours: ".$attendee_hours : "", 0, 1, 'C');
+    $pdf->Cell($page_width, 0, !empty($attendee_hours) ? fpdf_encode_text($hours_field_prefix.": ".$attendee_hours) : "", 0, 1, 'C');
 
-    $pdf->SetXY(0, $misc_text_position);
+    $pdf->SetXY($centered_x, $misc_text_position);
     $pdf->SetFont('Arial', '', 12);
-    $pdf->Cell($page_width, 0, !empty($certificate_misc_text) ? $certificate_misc_text : "", 0, 1, 'C');
+    $pdf->MultiCell($text_limit, 5, !empty($certificate_misc_text) ? fpdf_encode_text($certificate_misc_text) : "", 0, 'C', false);
 
     $pdf->SetXY(0, $date_position);
     $pdf->SetFont('Arial', '', 16);
-    $pdf->Cell($page_width, 0, $training_date, 0, 1, 'C');
+    $pdf->Cell($page_width, 0, fpdf_encode_text($training_date), 0, 1, 'C');
 
     
     // Get the post publish date to determine the correct upload directory
@@ -173,7 +225,8 @@ function generate_course_certificate($name, $course_name, $course_id, $attendee_
     $upload_dir = wp_upload_dir($post_date);
     
     // Find and delete any existing certificate files for this person to avoid duplicates.
-    $search_pattern = $upload_dir['path'] . "/certificate_".$formatted_date."__".$name."_".$course_id.".pdf";
+    // Use $safe_name for file path (removes problematic characters like /)
+    $search_pattern = $upload_dir['path'] . "/certificate_".$formatted_date."__".$safe_name."_".$course_id.".pdf";
     $existing_files = glob($search_pattern);
     
     if (is_array($existing_files)) {
@@ -183,7 +236,8 @@ function generate_course_certificate($name, $course_name, $course_id, $attendee_
     }
     
     // Define the new file path and create the certificate.
-    $file_path = $upload_dir['path'] . "/certificate_".$formatted_date."__".$name."_".$course_id.".pdf";
+    // Use $safe_name for file path, but $name (with diacritics) on the actual certificate
+    $file_path = $upload_dir['path'] . "/certificate_".$formatted_date."__".$safe_name."_".$course_id.".pdf";
 
     $pluginlog = plugin_dir_path(__FILE__).'debug.log';
     $message = '$file_path: ' . $file_path . PHP_EOL;
@@ -447,6 +501,7 @@ function certificate_generator_admin_page_content() {
                         <option value="all">All Attendees</option>
                         <option value="pending">Pending (Not Sent Yet)</option>
                         <option value="sent">Sent Successfully</option>
+                        <option value="no_sent_date">No Sent On Date</option>
                         <option value="failed">Failed (All Types)</option>
                         <option value="invalid_format">Invalid Email Format</option>
                         <option value="domain_not_exist">Domain Does Not Exist</option>
@@ -460,7 +515,7 @@ function certificate_generator_admin_page_content() {
                         <option value="attachment_too_large">Attachment Too Large</option>
                         <option value="temporary_failure">Temporary Failure</option>
                     </select>
-                    <p class="description">Filter attendee list by certificate status to easily resend failed certificates.</p>
+                    <p class="description">Filter attendee list by certificate status. "No Sent On Date" shows attendees without a successful send date recorded.</p>
                 </div>
                 
                 <div class="attendee-selection" style="margin-bottom: 15px;">
@@ -678,6 +733,9 @@ function certificate_generator_admin_page_content() {
                 alert('Please select an attendee or "All".');
                 return;
             }
+            
+            // Get the current status filter
+            var statusFilter = $('#status_filter').val();
 
             $(this).prop('disabled', true);
             $('#progress-area').show();
@@ -690,7 +748,7 @@ function certificate_generator_admin_page_content() {
             resultsData = [];
             $('#results-table-body').empty();
             
-            sendNextCertificate(courseId, 0, attendeeSelection);
+            sendNextCertificate(courseId, 0, attendeeSelection, statusFilter);
         });
         
         // Function to add row to results table
@@ -781,7 +839,7 @@ function certificate_generator_admin_page_content() {
             document.body.removeChild(link);
         });
 
-        function sendNextCertificate(courseId, startIndex, attendeeSelection) {
+        function sendNextCertificate(courseId, startIndex, attendeeSelection, statusFilter) {
             $.ajax({
                 url: ajaxurl,
                 type: 'POST',
@@ -789,7 +847,8 @@ function certificate_generator_admin_page_content() {
                     action: 'send_certificates',
                     course_id: courseId,
                     start_index: startIndex,
-                    attendee_selection: attendeeSelection
+                    attendee_selection: attendeeSelection,
+                    status_filter: statusFilter
                 },
                 timeout: 60000, // 60 second timeout per request
                 success: function(response) {
@@ -849,7 +908,7 @@ function certificate_generator_admin_page_content() {
                                 'Currently sending to: ' + data.current_recipient_email
                             );
                             // Continue with next certificate
-                            sendNextCertificate(courseId, startIndex + 1, attendeeSelection);
+                            sendNextCertificate(courseId, startIndex + 1, attendeeSelection, statusFilter);
                         }
                     } else {
                         $('#progress-message').text('Error: ' + response.data);
@@ -1034,18 +1093,32 @@ function certificate_generator_settings_page_content() {
                 <table class="form-table">
                     <tr>
                         <th scope="row">
-                            <label>Enable Group-Based Filtering</label>
+                            <label>Enable Role-Based Filtering</label>
                         </th>
                         <td>
                             <label>
-                                <input type="checkbox" name="enable_network_filtering" value="1" <?php checked($filtering_enabled, true); ?>>
-                                Filter trainings based on user's assigned groups/roles
+                                <input type="checkbox" name="enable_network_filtering" id="enable_network_filtering" value="1" <?php checked($filtering_enabled, true); ?>>
+                                <strong>Enable role-based training filtering</strong>
                             </label>
-                            <p class="description">When enabled, users only see trainings from their assigned groups.</p>
+                            <p class="description">
+                                <strong>Check this box</strong> if you want to restrict which trainings users can see based on their role/group assignments.<br>
+                                <strong>Uncheck this box</strong> if all users should see all trainings (no filtering).<br>
+                                <em>When disabled, the role mapping and taxonomy settings below are ignored.</em>
+                            </p>
                         </td>
                     </tr>
                     
-                    <tr>
+                    <!-- Filtering Configuration Section (hidden when filtering disabled) -->
+                    <tr class="filtering-config-section" style="<?php echo $filtering_enabled ? '' : 'display:none;'; ?>">
+                        <td colspan="2">
+                            <div style="background: #f0f0f1; padding: 15px; margin: 10px 0; border-left: 4px solid #2271b1;">
+                                <h4 style="margin-top: 0;">Role-Based Filtering Configuration</h4>
+                                <p style="margin-bottom: 0;">Configure how users are mapped to trainings based on their roles and taxonomy terms.</p>
+                            </div>
+                        </td>
+                    </tr>
+                    
+                    <tr class="filtering-config-section" style="<?php echo $filtering_enabled ? '' : 'display:none;'; ?>">
                         <th scope="row">
                             <label for="taxonomy_for_filtering">Taxonomy for Filtering</label>
                         </th>
@@ -1066,6 +1139,7 @@ function certificate_generator_settings_page_content() {
                     </tr>
                 </table>
                 
+                <div class="filtering-config-section" style="<?php echo $filtering_enabled ? '' : 'display:none;'; ?>">
                 <hr>
                 
                 <h3>Role to Group Mappings</h3>
@@ -1133,6 +1207,7 @@ function certificate_generator_settings_page_content() {
                 <div class="notice notice-info inline" style="margin-top: 20px;">
                     <p><strong>Note:</strong> After changing taxonomy or mappings, users may need to log out and back in for changes to take effect.</p>
                 </div>
+                </div> <!-- End filtering-config-section -->
             </div>
             
             <div id="email-settings" class="tab-content" style="display: none;">
@@ -1324,6 +1399,15 @@ function certificate_generator_settings_page_content() {
             $('.tab-content').hide();
             $($(this).attr('href')).show();
         });
+        
+        // Toggle filtering configuration sections when checkbox changes
+        $('#enable_network_filtering').on('change', function() {
+            if ($(this).is(':checked')) {
+                $('.filtering-config-section').slideDown();
+            } else {
+                $('.filtering-config-section').slideUp();
+            }
+        });
     });
     </script>
     
@@ -1362,6 +1446,12 @@ function update_attendee_certificate_status($course_id, $attendee_index, $status
     
     // Update the certificate_status field for this attendee
     $attendees[$attendee_index]['certificate_status'] = $status;
+    
+    // Record the date when certificate was successfully sent
+    if ($status === 'sent' && isset($attendees[$attendee_index]['successfully_sent_on'])) {
+        $attendees[$attendee_index]['successfully_sent_on'] = current_time('Y-m-d H:i:s');
+        error_log("Recorded send date for {$attendees[$attendee_index]['attendee']}: " . $attendees[$attendee_index]['successfully_sent_on']);
+    }
     
     // Optionally store the details/error message in a separate field if it exists
     if (!empty($details) && isset($attendees[$attendee_index]['certificate_status_details'])) {
@@ -1419,6 +1509,10 @@ function send_certificates_via_ajax() {
     $course_id = intval($_POST['course_id']);
     $start_index = isset($_POST['start_index']) ? intval($_POST['start_index']) : 0;
     $attendee_selection = isset($_POST['attendee_selection']) ? $_POST['attendee_selection'] : 'all';
+    $status_filter = isset($_POST['status_filter']) ? sanitize_text_field($_POST['status_filter']) : 'all';
+    
+    // Log the filter being applied
+    error_log("Certificate generation: course_id={$course_id}, start_index={$start_index}, attendee_selection={$attendee_selection}, status_filter={$status_filter}");
     
     // Use transient for lock with timestamp
     $lock_key = 'cert_lock_' . $course_id;
@@ -1458,12 +1552,26 @@ function send_certificates_via_ajax() {
         return;
     }
     
+    // Store original indices before filtering
+    $attendees_with_indices = array();
+    foreach ($attendees as $index => $attendee) {
+        $attendees_with_indices[] = array(
+            'data' => $attendee,
+            'original_index' => $index
+        );
+    }
+    
     // If a specific attendee is selected (not "all")
     if ($attendee_selection !== 'all') {
         $attendee_index = intval($attendee_selection);
         if (isset($attendees[$attendee_index])) {
-            // Create a new array with just the selected attendee
-            $attendees = array($attendees[$attendee_index]);
+            // Create array with just the selected attendee and preserve original index
+            $attendees_with_indices = array(
+                array(
+                    'data' => $attendees[$attendee_index],
+                    'original_index' => $attendee_index
+                )
+            );
             // Reset start_index since we're only processing one attendee
             $start_index = 0;
         } else {
@@ -1471,9 +1579,39 @@ function send_certificates_via_ajax() {
             wp_send_json_error('Selected attendee not found.');
             return;
         }
+    } else {
+        // When selecting "all", apply status filter
+        if ($status_filter !== 'all') {
+            $filtered_attendees = array();
+            
+            foreach ($attendees_with_indices as $item) {
+                $attendee = $item['data'];
+                $status = isset($attendee['certificate_status']) ? $attendee['certificate_status'] : 'pending';
+                $include_attendee = false;
+                
+                if ($status_filter === 'no_sent_date') {
+                    // Include if no successfully_sent_on date
+                    $sent_date = isset($attendee['successfully_sent_on']) ? $attendee['successfully_sent_on'] : '';
+                    $include_attendee = empty($sent_date);
+                } elseif ($status_filter === 'failed') {
+                    // Include all non-sent, non-pending statuses
+                    $include_attendee = ($status !== 'sent' && $status !== 'pending');
+                } else {
+                    // Exact match for specific status
+                    $include_attendee = ($status === $status_filter);
+                }
+                
+                if ($include_attendee) {
+                    $filtered_attendees[] = $item;
+                }
+            }
+            
+            $attendees_with_indices = $filtered_attendees;
+            error_log("Filtered attendees from " . count($attendees) . " to " . count($attendees_with_indices) . " based on status filter: {$status_filter}");
+        }
     }
     
-    $total_attendees = count($attendees);
+    $total_attendees = count($attendees_with_indices);
     
     if ($start_index >= $total_attendees) {
         delete_transient($lock_key);
@@ -1484,7 +1622,11 @@ function send_certificates_via_ajax() {
         return;
     }
     
-    $attendee = $attendees[$start_index];
+    // Get attendee data and original index
+    $attendee_item = $attendees_with_indices[$start_index];
+    $attendee = $attendee_item['data'];
+    $original_index = $attendee_item['original_index'];
+    
     $name = $attendee['attendee'];
     $email = $attendee['attendee_email_address'];
     $hours = isset($attendee['attendee_hours']) ? $attendee['attendee_hours'] : '';
@@ -1511,8 +1653,8 @@ function send_certificates_via_ajax() {
     if ($email_validation_error) {
         error_log("Skipping certificate for {$name} ({$email}): {$email_validation_error}");
         
-        // Update status in ACF repeater
-        update_attendee_certificate_status($course_id, $start_index, $validation_status, $email_validation_error);
+        // Update status in ACF repeater using original index
+        update_attendee_certificate_status($course_id, $original_index, $validation_status, $email_validation_error);
         
         // Track validation failure
         $failed_emails = get_transient('cert_failed_' . $course_id) ?: array();
@@ -1578,10 +1720,10 @@ function send_certificates_via_ajax() {
         gc_collect_cycles();
     }
 
-    // Determine status and update ACF
+    // Determine status and update ACF using original index
     if ($send_result) {
         // Success - update status to 'sent'
-        update_attendee_certificate_status($course_id, $start_index, 'sent', 'Certificate sent successfully');
+        update_attendee_certificate_status($course_id, $original_index, 'sent', 'Certificate sent successfully');
         $current_status = 'sent';
         $current_details = 'Certificate sent successfully';
     } else {
@@ -1592,7 +1734,7 @@ function send_certificates_via_ajax() {
         }
         
         $error_status = parse_email_error_to_status($error_message);
-        update_attendee_certificate_status($course_id, $start_index, $error_status, $error_message);
+        update_attendee_certificate_status($course_id, $original_index, $error_status, $error_message);
         
         error_log($error_message);
         
@@ -1863,6 +2005,10 @@ function get_course_attendees_via_ajax() {
         
         if ($status_filter === 'all') {
             $include_attendee = true;
+        } elseif ($status_filter === 'no_sent_date') {
+            // Show attendees without a successfully_sent_on date
+            $sent_date = isset($attendee['successfully_sent_on']) ? $attendee['successfully_sent_on'] : '';
+            $include_attendee = empty($sent_date);
         } elseif ($status_filter === 'failed') {
             // "Failed" includes all non-sent, non-pending statuses
             $include_attendee = ($status !== 'sent' && $status !== 'pending');
