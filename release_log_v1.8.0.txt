@@ -1,0 +1,200 @@
+Change Log
+=============================
+v1.8.0
+Consolidation and bugfix release. Merges the six critical fixes from the synthesized
+v1.7.11 reference into the v1.7.13 upstream line. v1.7.12 and v1.7.13 branched from
+v1.7.9 and never received these fixes, so five of the six were still fully present as
+defects in v1.7.13. No new features. Base: v1.7.13.
+
+- CRITICAL FIX: Batch sends silently skipped roughly half the selected attendees
+  whenever a status filter was active. send_certificates_via_ajax() re-fetched and
+  re-filtered the attendee list on every AJAX call, then indexed it with the positional
+  counter supplied by the JS. Each successful send removed that attendee from the
+  filtered list, so the list shrank by one while the counter advanced by one - the
+  batch stepped forward two positions per iteration and then terminated early,
+  reporting success. Verified against real site data: on a 114-attendee training with
+  the Pending filter, 57 attendees received a certificate and 57 received nothing while
+  the UI reported the batch complete. Attendees were never sent duplicates; they were
+  skipped. The JS now builds an authoritative ordered list of ACF indices from the
+  dropdown at click time and sends the exact acf_index and total_to_send with each
+  request; the PHP indexes ACF directly and no longer re-fetches, re-filters, or
+  re-sorts. (Source: v1.7.11)
+- CRITICAL FIX: The progress display named the wrong recipient throughout a batch. The
+  dropdown was sorted alphabetically by get_course_attendees_via_ajax() while the send
+  handler worked in raw ACF storage order, so the "Currently sending to" name and the
+  results table rarely corresponded to the certificate actually being generated. On the
+  sample training measured above, only 30 of 114 attendees sat at a dropdown position
+  matching their ACF index. Resolved by the same acf_index change. (Source: v1.7.11)
+- FIX: Batch completion is now evaluated before the attendee index guard, so the
+  terminating request of a batch cannot produce a spurious "Selected attendee not
+  found" error. (New in v1.8.0)
+- FIX: CSV-imported attendees never had their send date or status details recorded.
+  update_attendee_certificate_status() guarded the writes to successfully_sent_on and
+  certificate_status_details with isset(), and CSV-imported attendees are created
+  without those keys, so both writes were silent no-ops. Both fields are now written
+  unconditionally. (Source: v1.7.11)
+- FIX: Addresses at nonexistent top-level domains passed validation and were treated
+  as deliverable, because some DNS resolvers answer MX/A lookups positively for fake
+  TLDs such as .xyg. Domain validation is now two-stage: the full domain must have MX
+  or A records, and the TLD itself must have NS records. (Source: v1.7.11)
+- FIX: CSV import silently discarded every row with an invalid email address, with no
+  feedback to the admin. All rows with a name are now imported; rows with a bad email
+  are pre-flagged as certificate_status = 'invalid_format' so they appear in the UI
+  immediately and can be corrected, and the upload response returns flagged_count and
+  flagged_message. (Source: v1.7.11)
+- FIX: The attendee summary reported "Failed: N" immediately after a CSV import.
+  Freshly imported attendees carry an empty certificate_status, which fell through to
+  the failed bucket. Blank status is now treated as pending in the statistics counter,
+  the "failed" filter branch, and the exact-match filter branch. (Source: v1.7.11)
+- FIX: Restored the post-title fallback for the course name in
+  send_certificates_via_ajax(). v1.7.13 reduced this to get_field('training_name')
+  alone, so a training with an empty training_name field produced a blank course name
+  in the email body and on the certificate. This also restores consistency with the
+  CSV upload path, which never lost the fallback. (Regression from v1.7.13)
+- NEW: Email Settings page under Certificate Generator, available to users with the
+  manage_certificates capability, allowing role-based (non-administrator) users to
+  edit the default email message and sender identity without administrator access.
+  (Carried forward from v1.7.12)
+- NEW: Configurable sender identity via the email_sender_name and email_sender_email
+  settings, falling back to the site name and admin email. (Carried forward from
+  v1.7.12)
+- CHANGE: The {course_center} email placeholder was renamed to {course_administrator}
+  in v1.7.12 and remains so. See the upgrade note below. (Carried forward from v1.7.12)
+- IMPROVEMENT: Generated PDF files are retained on the server for later retrieval
+  instead of being unlinked after send; duplicate cleanup is handled by
+  generate_course_certificate(). (Carried forward from v1.7.12)
+- IMPROVEMENT: Sender identity is applied via a From: header rather than the
+  wp_mail_from / wp_mail_from_name filters. The v1.7.12 approach tore the filters down
+  with remove_all_filters(), which stripped every callback on those hooks including
+  Post SMTP's own, causing SendGrid to silently drop messages that reported as sent.
+  (Carried forward from v1.7.13)
+- IMPROVEMENT: Failure warnings in the send response now report $current_details rather
+  than a variable that was not guaranteed to be defined in that scope. (Carried forward
+  from v1.7.13)
+- IMPROVEMENT: get_matching_role_mappings() returns a flat, numerically indexed list of
+  taxonomy term slugs rather than a metagroup_id-keyed map. (Carried forward from
+  v1.7.13)
+- Security: All three AJAX handlers - send_certificates_via_ajax,
+  handle_attendees_csv_upload, and get_course_attendees_via_ajax - verify the
+  cert_gen_ajax nonce via check_ajax_referer(). (Carried forward from v1.7.13)
+
+Regressions corrected in the upstream line (both already resolved by v1.7.13, recorded
+here for completeness):
+- v1.7.12 removed submit_button('Save Settings') from the Role & Access Control page,
+  leaving the form with no submit control - role mappings could not be saved from the
+  admin UI at all. Restored in v1.7.13 and present in v1.8.0.
+- v1.7.12's remove_all_filters('wp_mail_from') teardown stripped Post SMTP's own hook
+  callbacks. Replaced by the From: header approach in v1.7.13 and present in v1.8.0.
+
+Discarded during the merge:
+- v1.7.12 wp_mail_from / remove_all_filters sender handling, superseded by the v1.7.13
+  From: header approach.
+- The v1.7.11 reference's commented-out nl2br() call. v1.7.13 independently solved the
+  same doubled-line-break problem by removing the call outright with an explanatory
+  comment; the upstream implementation was kept.
+- The v1.7.11 reference's removal of the post-send PDF unlink, already present in the
+  v1.7.13 base by way of v1.7.12.
+
+Preserved without modification:
+- PublishPress role/group filtering: get_matching_role_mappings(),
+  get_current_user_attc_groups(), certificate_generator_settings_page_content(),
+  certificate_generator_get_settings(), certificate_generator_get_role_mappings(),
+  role_group_mappings storage, group taxonomy handling, and the tax_query filtering
+  applied to the training dropdown.
+
+Upgrade notes for v1.8.0:
+- Sites upgrading from v1.7.11 or earlier: the {course_center} placeholder was renamed
+  to {course_administrator} in v1.7.12. Any stored default email message or
+  per-training certificate_email_message still containing {course_center} will render
+  that token literally. Review the message under Certificate Generator -> Email
+  Settings and in each training's Certificate Email Message field after upgrading.
+- Configure the sender name and sender address under Certificate Generator -> Email
+  Settings. The sender address should be a SendGrid-authorized sender.
+- No database migration is required. Existing certificate_generator_settings values are
+  preserved, and the new email keys fall back to the site name and admin email until
+  set.
+
+Corrections made to the reference implementation during merge:
+Both were found by running the merged plugin against a live WordPress instance with
+real data. Neither is detectable by code review alone.
+- The pending-status check specified in the reference compares certificate_status
+  against ''. ACF returns boolean false - not '' and not an absent key - for a repeater
+  subfield that was never populated, and false === '' is false, so those rows fell
+  through to the failure branch and were excluded from the Pending filter. A survey of
+  the test site found 54 rows in this shape. v1.8.0 normalises with a (string) cast
+  before comparing.
+- The email-domain check specified in the reference validates the TLD with
+  checkdnsrr($tld, 'NS'). checkdnsrr() resolves through res_search(), which appends the
+  system's DNS search domain to any single-label name, so 'com' is looked up as
+  'com.<search-domain>' and fails. Observed live: every attendee was flagged
+  domain_not_exist and no mail was sent at all. v1.8.0 queries '$tld.' with a trailing
+  dot to force an absolute lookup. Shipping the reference form of this check would have
+  blocked all outbound certificate mail on any host with a DNS search domain configured.
+
+Removed - certificate_status_details:
+This sub-field was written by the plugin on every status change and flagged during CSV
+import, and ACF_FIELDS_REFERENCE.md listed it as required. Investigation showed it was
+write-only: two writes, zero reads anywhere in the plugin, nothing else in wp-content
+referencing it, zero ACF field definitions on the reference site (including trashed), and
+zero rows of stored data in postmeta. Because ACF silently discards writes to sub-fields
+that are not defined, it had never stored a value. v1.8.0 removes both writes rather than
+asking every site to create a field nothing reads.
+
+The failure reason is not lost. It is still returned live to the send progress UI via
+current_details, which is built from local state and never read this field, and it is now
+folded into the existing status-change log line, e.g.
+  Updated certificate status for Bob Brown to: invalid_format (Invalid email format)
+For send failures that text includes PHPMailer's raw ErrorInfo, which is the only
+information the free-text detail carried that certificate_status does not. The $details
+parameter of update_attendee_certificate_status() is retained and feeds that log line, so
+no call site changed.
+
+Sites that already have the sub-field defined can delete it; it is now inert.
+
+Known cosmetic issue, not fixed:
+- The batch completion response reports emails_sent as the size of the batch rather than
+  the number actually delivered, so a batch containing addresses that fail validation
+  overcounts. emails_succeeded is likewise derived from the batch total minus the failure
+  transient rather than counted from actual sends, so it can also overstate. Observed: a
+  5-attendee batch with 2 real sends and 3 flagged addresses reported emails_sent 5 and
+  emails_succeeded 4. Cosmetic only - the per-attendee statuses written to ACF are
+  correct, and they are what the UI filters on. Carried over unchanged from the
+  reference; v1.8.0 is consolidation and bugfix only.
+
+Verification performed:
+- php -l clean; all six fix fingerprints present; no orphaned variables from the removed
+  re-fetch block; three AJAX nonce checks; both settings-page submit buttons present.
+- Live batch of eight synthetic attendees on a LocalWP instance with outbound mail
+  blocked at pre_wp_mail: all eight processed exactly once, no skips and no duplicates,
+  six messages generated with one PDF attachment each, successfully_sent_on written on
+  all six, and the two bad addresses classified invalid_format and domain_not_exist with
+  no send and no date. The same roster under v1.7.9 skipped 50% of recipients.
+- CSV import of six rows (two valid, three malformed addresses, one nameless): five
+  imported, nameless row dropped, three flagged invalid_format and reported in
+  flagged_message. Under v1.7.13 those three would have been silently discarded.
+- Role/group filtering was not exercised; it was carried through the merge untouched.
+
+Documentation added in v1.8.0:
+- ACF_FIELDS_REFERENCE.md was reinstated. It was present through v1.7.11 but absent from
+  v1.7.12 and v1.7.13, so the merge base never carried it. The reinstated copy was
+  rebuilt against v1.8.0: every get_field() call and attendee sub-key in the plugin was
+  enumerated and reconciled against the field groups configured on a live site. It
+  corrects the following errors carried by the last published revision:
+  * The attendee email sub-field was documented as email_address. The correct name is
+    attendee_email_address; email_address appears nowhere in the plugin. A repeater built
+    from the old document would silently send nothing.
+  * The certificate_status option list named ten values the plugin has never written
+    (failed, invalid_email, domain_error, no_mailbox, spam_blocked, bounced, duplicate,
+    skipped, manually_sent, unknown_error). Replaced with the thirteen values the code
+    actually writes, each mapped to the condition that produces it.
+  * successfully_sent_on was entirely undocumented despite being written on every
+    successful send and driving the "No Sent On Date" filter.
+  * training_name and email_subject were undocumented.
+  * Types corrected: training_date is a Date Picker, certificate_email_message is a
+    WYSIWYG, and attendee_hours is Text (not Number).
+  * The {course_center} placeholder rename to {course_administrator} in v1.7.12 was not
+    reflected anywhere in the document.
+  * Role/group filtering is described accurately: the plugin reads post terms in the
+    group taxonomy directly and does not read any ACF field for this purpose.
+  The document also flags certificate_status_details as commonly missing and silently
+  failing, per the deployment prerequisite noted above.

@@ -3,7 +3,7 @@
 Plugin Name: Course Certificate Generator
 Plugin URI: https://kcwebprogrammers.com/plugins/
 Description: Generate and email course completion certificates for custom post type "training".
-Version: 1.7.9
+Version: 1.8.0
 Author: KC Web Programmers
 Author URI: https://kcwebprogrammers.com/
 License: GPL2
@@ -26,9 +26,11 @@ function certificate_generator_get_settings() {
         'role_group_mappings' => array(),
         'taxonomy_for_filtering' => 'group',
         'enable_network_filtering' => true,
-        'default_email_message' => "Thank you for participating in {course_name}, hosted by the {course_center}.\nAttached is your certificate, awarded for attending the training.\nPlease keep this certificate for your records.\n\nIf you have any questions or require additional support, feel free to reach out to us.\nYou can contact your regional center that awarded your certificate or find them here: https://attcnetwork.org/find-your-center/",
-    );
+        'email_sender_name' => '',
+        'email_sender_email' => get_option('admin_email'),
     
+        'default_email_message' => "Hello {attendee_name}\nThank you for participating in {course_name}, hosted by the {course_administrator}.\nAttached is your certificate, awarded for attending the training.\nPlease keep this certificate for your records.\nIf you have any questions or require additional support, feel free to reach out to us.",
+    );
     $settings = get_option('certificate_generator_settings', $defaults);
     
     // Ensure defaults are set if option exists but is missing keys
@@ -282,12 +284,14 @@ function send_certificate_email($name, $email, $course_name, $course_id, $course
     
     // Replace placeholders in message
     $message = str_replace('{course_name}', $course_name, $message);
-    $message = str_replace('{course_center}', $course_center, $message);
+    $message = str_replace('{course_administrator}', $course_center, $message);
     $message = str_replace('{attendee_name}', $name, $message);
     
-    // Convert line breaks to HTML
-    $message = nl2br($message);
-    
+    // NOTE: nl2br() is intentionally omitted here. The certificate_email_message
+    // field is a WYSIWYG editor that already outputs HTML (<br>/<p> tags).
+    // Calling nl2br() on HTML doubles up line breaks. The plain-text default
+    // fallback message uses \n which email clients handle adequately in HTML mode.
+
     // Set up headers
     $headers = array('Content-Type: text/html; charset=UTF-8');
     
@@ -302,21 +306,36 @@ function send_certificate_email($name, $email, $course_name, $course_id, $course
 
     error_log("Attempting to send email to: " . $email . " with subject: " . $subject);
     
+    // Get sender info from settings
+    $settings = certificate_generator_get_settings();
+    $sender_name  = !empty($settings['email_sender_name'])  ? $settings['email_sender_name']  : get_bloginfo('name');
+    $sender_email = !empty($settings['email_sender_email']) ? $settings['email_sender_email'] : get_option('admin_email');
+
+    // Pass the From address directly in the headers array.
+    // This is the correct wp_mail() approach and is fully compatible with
+    // SMTP plugins such as Post SMTP / WP Mail SMTP — they read this header
+    // and forward it to SendGrid without conflict.
+    // IMPORTANT: Do NOT use add_filter('wp_mail_from') here — those filters
+    // are not removed cleanly between batch sends and can strip the From
+    // address that Post SMTP has configured, causing SendGrid to silently
+    // drop messages that appear "sent" on the WordPress side.
+    $headers[] = 'From: ' . $sender_name . ' <' . $sender_email . '>';
+
     // Reset PHPMailer errors before sending
     global $phpmailer;
     if (isset($phpmailer)) {
         $phpmailer->clearAllRecipients();
         $phpmailer->clearAttachments();
     }
-    
+
     // Capture any PHP errors during wp_mail
     $mail_errors = array();
     set_error_handler(function($errno, $errstr) use (&$mail_errors) {
         $mail_errors[] = $errstr;
     });
-    
+
     $result = wp_mail($email, $subject, $message, $headers, $attachments);
-    
+
     restore_error_handler();
     
     // Check for SMTP or PHPMailer errors even if result is true
@@ -344,10 +363,12 @@ function send_certificate_email($name, $email, $course_name, $course_id, $course
         $result = false; // Override result if we detected errors
     }
     
-    // Clean up the PDF file after sending to free memory
-    if (file_exists($pdf_path)) {
-        @unlink($pdf_path);
-    }
+    // NOTE: PDF files are kept permanently on server for user retrieval
+    // The generate_course_certificate() function handles duplicate cleanup
+    // Memory management during batch processing is handled by:
+    //   - Garbage collection after each PDF generation
+    //   - PHP memory limit increases
+    //   - Processing one certificate at a time via AJAX
 
     return $result;
 }
@@ -376,7 +397,7 @@ function add_certificate_generator_admin_page() {
         23
     );
     
-    // Add Settings submenu
+    // Add Settings submenu (admin only)
     add_submenu_page(
         'certificate-generator',
         'Settings',
@@ -385,11 +406,24 @@ function add_certificate_generator_admin_page() {
         'certificate-generator-settings',
         'certificate_generator_settings_page_content'
     );
+    
+    // Add Email Settings submenu (accessible to role-based users)
+    add_submenu_page(
+        'certificate-generator',
+        'Email Settings',
+        'Email Settings',
+        'manage_certificates',
+        'certificate-generator-email-settings',
+        'certificate_generator_email_settings_page_content'
+    );
 }
 add_action('admin_menu', 'add_certificate_generator_admin_page');
 
 function certificate_generator_admin_page_content() {
     ?>
+    <script>
+    var certGenNonce = '<?php echo wp_create_nonce('cert_gen_ajax'); ?>';
+    </script>
     <div class="wrap">
         <h1>Course Certificate Manager</h1>
         
@@ -638,7 +672,8 @@ function certificate_generator_admin_page_content() {
             $.post(ajaxurl, {
                 action: 'get_course_attendees',
                 course_id: courseId,
-                status_filter: statusFilter
+                status_filter: statusFilter,
+                nonce: certGenNonce
             }, function(response) {
                 if (response.success && response.data.attendees) {
                     var attendees = response.data.attendees;
@@ -690,6 +725,7 @@ function certificate_generator_admin_page_content() {
             formData.append('action', 'upload_attendees_csv');
             formData.append('course_id', courseId);
             formData.append('attendees_csv', fileInput.files[0]);
+            formData.append('nonce', certGenNonce);
             
             $('#upload-progress').show();
             $('#upload-message').text('Uploading and processing CSV...');
@@ -703,13 +739,15 @@ function certificate_generator_admin_page_content() {
                 contentType: false,
                 success: function(response) {
                     if (response.success) {
-                        $('#upload-message').html(
-                            'Success! Added ' + response.data.count + ' attendees.<br>' +
-                            'Updated training: ' + response.data.course_name
-                        );
+                        var msg = 'Success! Added ' + response.data.count + ' attendees.<br>' +
+                                  'Updated training: ' + response.data.course_name;
+                        if (response.data.flagged_message) {
+                            msg += '<br><strong style="color:#d63638;">⚠ ' + response.data.flagged_message + '</strong>';
+                        }
+                        $('#upload-message').html(msg);
                         setTimeout(function() {
                             location.reload();
-                        }, 2000);
+                        }, response.data.flagged_message ? 5000 : 2000);
                     } else {
                         $('#upload-message').text('Error: ' + response.data);
                     }
@@ -747,8 +785,24 @@ function certificate_generator_admin_page_content() {
             // Clear previous results
             resultsData = [];
             $('#results-table-body').empty();
-            
-            sendNextCertificate(courseId, 0, attendeeSelection, statusFilter);
+
+            // Build an ordered list of ACF indices from the current dropdown.
+            // This is the authoritative send order — we pass it to the PHP handler
+            // on every request so both sides always agree on which attendee is
+            // which, regardless of sort order or status filtering.
+            var orderedIndices = [];
+            if (attendeeSelection === 'all') {
+                $('#attendee_select option').each(function() {
+                    var val = $(this).val();
+                    if (val !== 'all' && val !== '') {
+                        orderedIndices.push(parseInt(val, 10));
+                    }
+                });
+            } else {
+                orderedIndices.push(parseInt(attendeeSelection, 10));
+            }
+
+            sendNextCertificate(courseId, 0, attendeeSelection, statusFilter, orderedIndices);
         });
         
         // Function to add row to results table
@@ -839,7 +893,16 @@ function certificate_generator_admin_page_content() {
             document.body.removeChild(link);
         });
 
-        function sendNextCertificate(courseId, startIndex, attendeeSelection, statusFilter) {
+        function sendNextCertificate(courseId, startIndex, attendeeSelection, statusFilter, orderedIndices) {
+            // Determine the actual ACF index for this position in the send queue.
+            // orderedIndices is the authoritative list built from the dropdown at
+            // click time — it matches exactly what the user sees, in display order.
+            var acfIndex = (attendeeSelection === 'all')
+                ? orderedIndices[startIndex]
+                : orderedIndices[0];
+
+            var totalToSend = orderedIndices.length;
+
             $.ajax({
                 url: ajaxurl,
                 type: 'POST',
@@ -847,8 +910,11 @@ function certificate_generator_admin_page_content() {
                     action: 'send_certificates',
                     course_id: courseId,
                     start_index: startIndex,
+                    acf_index: acfIndex,
+                    total_to_send: totalToSend,
                     attendee_selection: attendeeSelection,
-                    status_filter: statusFilter
+                    status_filter: statusFilter,
+                    nonce: certGenNonce
                 },
                 timeout: 60000, // 60 second timeout per request
                 success: function(response) {
@@ -908,7 +974,7 @@ function certificate_generator_admin_page_content() {
                                 'Currently sending to: ' + data.current_recipient_email
                             );
                             // Continue with next certificate
-                            sendNextCertificate(courseId, startIndex + 1, attendeeSelection, statusFilter);
+                            sendNextCertificate(courseId, startIndex + 1, attendeeSelection, statusFilter, orderedIndices);
                         }
                     } else {
                         $('#progress-message').text('Error: ' + response.data);
@@ -981,6 +1047,91 @@ function certificate_generator_admin_page_content() {
     <?php
 }
 
+// Email Settings page for role-based users
+function certificate_generator_email_settings_page_content() {
+    // Check user capabilities
+    if (!current_user_can('manage_certificates')) {
+        return;
+    }
+
+    // Handle form submission
+    if (isset($_POST['certificate_settings_nonce']) && wp_verify_nonce($_POST['certificate_settings_nonce'], 'save_certificate_settings')) {
+        
+        // Save only email settings
+        $settings = certificate_generator_get_settings();
+        $settings['email_sender_name'] = sanitize_text_field($_POST['email_sender_name'] ?? '');
+        $settings['email_sender_email'] = sanitize_email($_POST['email_sender_email'] ?? get_option('admin_email'));
+        $settings['default_email_message'] = wp_kses_post($_POST['default_email_message']);
+        
+        update_option('certificate_generator_settings', $settings);
+        
+        echo '<div class="notice notice-success"><p>Email settings saved successfully!</p></div>';
+    }
+    
+    // Load current settings
+    $settings = certificate_generator_get_settings();
+    $email_sender_name = $settings['email_sender_name'];
+    $email_sender_email = $settings['email_sender_email'];
+    $default_email_message = $settings['default_email_message'];
+    
+    ?>
+    <div class="wrap">
+        <h1><?php echo esc_html(get_admin_page_title()); ?></h1>
+        
+        <form method="post" action="">
+            <?php wp_nonce_field('save_certificate_settings', 'certificate_settings_nonce'); ?>
+            
+            <table class="form-table">
+                <tr>
+                    <th scope="row">
+                        <label for="default_email_message">Default Email Message</label>
+                    </th>
+                    <td>
+                        <textarea name="default_email_message" id="default_email_message" rows="10" class="large-text code"><?php echo esc_textarea($default_email_message); ?></textarea>
+                        <p class="description">
+                            <strong>Available placeholders:</strong><br>
+                            <code>{course_name}</code> - Training course title<br>
+                            <code>{course_administrator}</code> - Taxonomy term (center/organization name)<br>
+                            <code>{attendee_name}</code> - Recipient's name<br>
+                            <br>
+                            <strong>Note:</strong> Line breaks will be automatically converted to HTML. Basic HTML tags are allowed.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th scope="row">
+                        <label for="email_sender_name">Email Sender Name</label>
+                    </th>
+                    <td>
+                        <input type="text" name="email_sender_name" id="email_sender_name" value="<?php echo esc_attr($email_sender_name); ?>" class="regular-text" />
+                        <p class="description">
+                            Name to display as the sender of emails (e.g., "Training Department" or "John Smith"). If left blank, your site name will be used.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th scope="row">
+                        <label for="email_sender_email">Email Sender Address</label>
+                    </th>
+                    <td>
+                        <input type="email" name="email_sender_email" id="email_sender_email" value="<?php echo esc_attr($email_sender_email); ?>" class="regular-text" />
+                        <p class="description">
+                            The email address that certificates will be sent from. This should be a SendGrid-authorized sender address. If left blank, your admin email will be used.
+                        </p>
+                    </td>
+                </tr>
+            </table>
+            
+            <div class="notice notice-info inline" style="margin-top: 20px;">
+                <p><strong>Per-Training Customization:</strong> Trainers can override this message by filling in the "Certificate Email Message" field when editing a training post. They can also add a custom Reply-To email address.</p>
+            </div>
+            
+            <?php submit_button('Save Email Settings'); ?>
+        </form>
+    </div>
+    <?php
+}
+
 // Settings page content
 function certificate_generator_settings_page_content() {
     // Check user capabilities
@@ -1024,8 +1175,19 @@ function certificate_generator_settings_page_content() {
             'role_group_mappings' => $role_mappings,
             'taxonomy_for_filtering' => sanitize_text_field($_POST['taxonomy_for_filtering']),
             'enable_network_filtering' => isset($_POST['enable_network_filtering']),
-            'default_email_message' => wp_kses_post($_POST['default_email_message']),
         );
+        
+        // Preserve existing email settings
+        $existing_settings = get_option('certificate_generator_settings', array());
+        if (!empty($existing_settings['email_sender_name'])) {
+            $settings['email_sender_name'] = $existing_settings['email_sender_name'];
+        }
+        if (!empty($existing_settings['email_sender_email'])) {
+            $settings['email_sender_email'] = $existing_settings['email_sender_email'];
+        }
+        if (!empty($existing_settings['default_email_message'])) {
+            $settings['default_email_message'] = $existing_settings['default_email_message'];
+        }
         
         error_log('Certificate Settings: Saving full settings array: ' . print_r($settings, true));
         
@@ -1043,7 +1205,6 @@ function certificate_generator_settings_page_content() {
     $role_mappings = $settings['role_group_mappings'];
     $selected_taxonomy = $settings['taxonomy_for_filtering'];
     $filtering_enabled = $settings['enable_network_filtering'];
-    $default_email_message = $settings['default_email_message'];
     
     // Get available taxonomies for 'training' post type
     $taxonomies = get_object_taxonomies('training', 'objects');
@@ -1086,7 +1247,6 @@ function certificate_generator_settings_page_content() {
             
             <h2 class="nav-tab-wrapper">
                 <a href="#role-access" class="nav-tab nav-tab-active">Role & Access Control</a>
-                <a href="#email-settings" class="nav-tab">Email Settings</a>
             </h2>
             
             <div id="role-access" class="tab-content">
@@ -1209,35 +1369,6 @@ function certificate_generator_settings_page_content() {
                 </div>
                 </div> <!-- End filtering-config-section -->
             </div>
-            
-            <div id="email-settings" class="tab-content" style="display: none;">
-                <h3>Default Email Message</h3>
-                <p class="description">This message will be used when sending certificates if the trainer hasn't specified a custom message for their training. Individual trainings can override this with their own message.</p>
-                
-                <table class="form-table">
-                    <tr>
-                        <th scope="row">
-                            <label for="default_email_message">Default Email Message</label>
-                        </th>
-                        <td>
-                            <textarea name="default_email_message" id="default_email_message" rows="10" class="large-text code"><?php echo esc_textarea($default_email_message); ?></textarea>
-                            <p class="description">
-                                <strong>Available placeholders:</strong><br>
-                                <code>{course_name}</code> - Training course title<br>
-                                <code>{course_center}</code> - Regional center name<br>
-                                <code>{attendee_name}</code> - Recipient's name<br>
-                                <br>
-                                <strong>Note:</strong> Line breaks will be automatically converted to HTML. Basic HTML tags are allowed.
-                            </p>
-                        </td>
-                    </tr>
-                </table>
-                
-                <div class="notice notice-info inline" style="margin-top: 20px;">
-                    <p><strong>Per-Training Customization:</strong> Trainers can override this message by filling in the "Certificate Email Message" field when editing a training post. They can also add a custom Reply-To email address.</p>
-                </div>
-            </div>
-            
             <?php submit_button('Save Settings'); ?>
         </form>
     </div>
@@ -1444,24 +1575,28 @@ function update_attendee_certificate_status($course_id, $attendee_index, $status
         return false;
     }
     
-    // Update the certificate_status field for this attendee
+    // Update the certificate_status field for this attendee.
+    // NOTE: We write these keys unconditionally — do NOT use isset() guards here.
+    // CSV-imported attendees are built without these keys, so an isset() check
+    // would silently skip writing the status/date for those attendees.
     $attendees[$attendee_index]['certificate_status'] = $status;
-    
-    // Record the date when certificate was successfully sent
-    if ($status === 'sent' && isset($attendees[$attendee_index]['successfully_sent_on'])) {
+
+    if ($status === 'sent') {
         $attendees[$attendee_index]['successfully_sent_on'] = current_time('Y-m-d H:i:s');
         error_log("Recorded send date for {$attendees[$attendee_index]['attendee']}: " . $attendees[$attendee_index]['successfully_sent_on']);
     }
-    
-    // Optionally store the details/error message in a separate field if it exists
-    if (!empty($details) && isset($attendees[$attendee_index]['certificate_status_details'])) {
-        $attendees[$attendee_index]['certificate_status_details'] = $details;
-    }
-    
+
+    // NOTE: certificate_status_details is deliberately NOT written. It was a
+    // write-only field — nothing in the plugin ever read it back, no site had it
+    // defined as an ACF sub-field, and ACF silently discards writes to undefined
+    // sub-fields. $details is preserved as a parameter and recorded in the log
+    // below, which is where the failure reason was already being captured.
+
     // Save back to ACF
     update_field('attendees', $attendees, $course_id);
     
-    error_log("Updated certificate status for {$attendees[$attendee_index]['attendee']} to: {$status}");
+    error_log("Updated certificate status for {$attendees[$attendee_index]['attendee']} to: {$status}"
+        . (!empty($details) ? " ({$details})" : ''));
     
     return true;
 }
@@ -1498,6 +1633,8 @@ function parse_email_error_to_status($error_message) {
 }
 
 function send_certificates_via_ajax() {
+    check_ajax_referer('cert_gen_ajax', 'nonce');
+
     // Increase execution time and memory limits
     set_time_limit(300); // 5 minutes
     
@@ -1506,13 +1643,20 @@ function send_certificates_via_ajax() {
         ini_set('memory_limit', '256M');
     }
 
-    $course_id = intval($_POST['course_id']);
-    $start_index = isset($_POST['start_index']) ? intval($_POST['start_index']) : 0;
-    $attendee_selection = isset($_POST['attendee_selection']) ? $_POST['attendee_selection'] : 'all';
-    $status_filter = isset($_POST['status_filter']) ? sanitize_text_field($_POST['status_filter']) : 'all';
-    
+    $course_id          = intval($_POST['course_id']);
+    $start_index        = isset($_POST['start_index'])        ? intval($_POST['start_index'])                : 0;
+    $attendee_selection = isset($_POST['attendee_selection']) ? $_POST['attendee_selection']                 : 'all';
+    $status_filter      = isset($_POST['status_filter'])      ? sanitize_text_field($_POST['status_filter']) : 'all';
+
+    // acf_index: the exact ACF repeater index for this attendee, supplied by the
+    // JS from the dropdown. This is the fix for the sort-order mismatch bug — the
+    // PHP no longer derives which attendee to process from start_index; it uses
+    // the index the UI already knows about.
+    $acf_index     = isset($_POST['acf_index'])     ? intval($_POST['acf_index'])     : null;
+    $total_to_send = isset($_POST['total_to_send']) ? intval($_POST['total_to_send']) : null;
+
     // Log the filter being applied
-    error_log("Certificate generation: course_id={$course_id}, start_index={$start_index}, attendee_selection={$attendee_selection}, status_filter={$status_filter}");
+    error_log("Certificate generation: course_id={$course_id}, start_index={$start_index}, acf_index={$acf_index}, attendee_selection={$attendee_selection}, status_filter={$status_filter}");
     
     // Use transient for lock with timestamp
     $lock_key = 'cert_lock_' . $course_id;
@@ -1552,86 +1696,39 @@ function send_certificates_via_ajax() {
         return;
     }
     
-    // Store original indices before filtering
-    $attendees_with_indices = array();
-    foreach ($attendees as $index => $attendee) {
-        $attendees_with_indices[] = array(
-            'data' => $attendee,
-            'original_index' => $index
-        );
-    }
-    
-    // If a specific attendee is selected (not "all")
-    if ($attendee_selection !== 'all') {
-        $attendee_index = intval($attendee_selection);
-        if (isset($attendees[$attendee_index])) {
-            // Create array with just the selected attendee and preserve original index
-            $attendees_with_indices = array(
-                array(
-                    'data' => $attendees[$attendee_index],
-                    'original_index' => $attendee_index
-                )
-            );
-            // Reset start_index since we're only processing one attendee
-            $start_index = 0;
-        } else {
-            delete_transient($lock_key); 
-            wp_send_json_error('Selected attendee not found.');
-            return;
-        }
-    } else {
-        // When selecting "all", apply status filter
-        if ($status_filter !== 'all') {
-            $filtered_attendees = array();
-            
-            foreach ($attendees_with_indices as $item) {
-                $attendee = $item['data'];
-                $status = isset($attendee['certificate_status']) ? $attendee['certificate_status'] : 'pending';
-                $include_attendee = false;
-                
-                if ($status_filter === 'no_sent_date') {
-                    // Include if no successfully_sent_on date
-                    $sent_date = isset($attendee['successfully_sent_on']) ? $attendee['successfully_sent_on'] : '';
-                    $include_attendee = empty($sent_date);
-                } elseif ($status_filter === 'failed') {
-                    // Include all non-sent, non-pending statuses
-                    $include_attendee = ($status !== 'sent' && $status !== 'pending');
-                } else {
-                    // Exact match for specific status
-                    $include_attendee = ($status === $status_filter);
-                }
-                
-                if ($include_attendee) {
-                    $filtered_attendees[] = $item;
-                }
-            }
-            
-            $attendees_with_indices = $filtered_attendees;
-            error_log("Filtered attendees from " . count($attendees) . " to " . count($attendees_with_indices) . " based on status filter: {$status_filter}");
-        }
-    }
-    
-    $total_attendees = count($attendees_with_indices);
-    
-    if ($start_index >= $total_attendees) {
+    // Completion check first: the JS signals the end of a batch by calling with
+    // start_index === total_to_send, at which point acf_index is undefined. This
+    // must be evaluated before the index guard below, or a batch whose ACF array
+    // has no index 0 would terminate with a spurious "attendee not found" error.
+    if ($total_to_send !== null && $start_index >= $total_to_send) {
         delete_transient($lock_key);
         wp_send_json_success(array(
             'is_complete' => true,
-            'emails_sent' => $total_attendees
+            'emails_sent' => $total_to_send,
         ));
         return;
     }
-    
-    // Get attendee data and original index
-    $attendee_item = $attendees_with_indices[$start_index];
-    $attendee = $attendee_item['data'];
-    $original_index = $attendee_item['original_index'];
-    
-    $name = $attendee['attendee'];
-    $email = $attendee['attendee_email_address'];
-    $hours = isset($attendee['attendee_hours']) ? $attendee['attendee_hours'] : '';
+
+    // Guard: acf_index must exist in the ACF array.
+    if ($acf_index === null || !isset($attendees[$acf_index])) {
+        delete_transient($lock_key);
+        wp_send_json_error('Selected attendee not found (index ' . $acf_index . ').');
+        return;
+    }
+
+    // Use the exact ACF index supplied by the JS — no re-fetching, no re-sorting,
+    // no re-filtering here. The dropdown was already sorted and filtered by
+    // get_course_attendees_via_ajax(); reproducing that logic on this side is what
+    // caused the sort-order mismatch in the first place.
+    $attendee        = $attendees[$acf_index];
+    $original_index  = $acf_index;
+    $total_attendees = ($total_to_send !== null) ? $total_to_send : 1;
+
+    $name        = $attendee['attendee'];
+    $email       = $attendee['attendee_email_address'];
+    $hours       = isset($attendee['attendee_hours'])       ? $attendee['attendee_hours']       : '';
     $credentials = isset($attendee['attendee_credentials']) ? $attendee['attendee_credentials'] : '';
-    $ches = isset($attendee['attendee_ches']) ? $attendee['attendee_ches'] : '';
+    $ches        = isset($attendee['attendee_ches'])        ? $attendee['attendee_ches']        : '';
     
     // Validate email format and basic domain check
     $email_validation_error = null;
@@ -1639,13 +1736,32 @@ function send_certificates_via_ajax() {
     
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $email_validation_error = "Invalid email format";
-        $validation_status = 'invalid_format';
+        $validation_status      = 'invalid_format';
     } else {
-        // Extract domain and check if it has MX records
         $domain = substr(strrchr($email, "@"), 1);
-        if (!checkdnsrr($domain, 'MX') && !checkdnsrr($domain, 'A')) {
+
+        // Two-stage domain check:
+        // 1. Verify the full domain has MX or A records (catches dead domains).
+        // 2. Verify the TLD itself has NS records (catches fake TLDs like .xyg
+        //    that some resolvers answer positively for at the full-domain level).
+        $domain_ok = checkdnsrr($domain, 'MX') || checkdnsrr($domain, 'A');
+
+        if ($domain_ok) {
+            $parts = explode('.', $domain);
+            $tld   = end($parts);
+
+            // The trailing dot is REQUIRED. checkdnsrr() resolves through
+            // res_search(), which appends the system's DNS search domain to any
+            // single-label name — so a bare 'com' is looked up as 'com.<search>'
+            // and fails, which would reject every legitimate address on any host
+            // that has a search domain configured. The trailing dot marks the name
+            // as fully qualified and skips the search list.
+            $domain_ok = checkdnsrr($tld . '.', 'NS');
+        }
+
+        if (!$domain_ok) {
             $email_validation_error = "Domain does not exist or cannot receive email";
-            $validation_status = 'domain_not_exist';
+            $validation_status      = 'domain_not_exist';
         }
     }
     
@@ -1702,7 +1818,10 @@ function send_certificates_via_ajax() {
     }
     
     global $phpmailer;
-    // Use training_name ACF field if available, otherwise fall back to post title
+    // Use training_name ACF field if available, otherwise fall back to post title.
+    // The fallback is deliberate: a training with an empty training_name would
+    // otherwise send a blank course name in the email body and on the PDF. This
+    // also keeps this path consistent with handle_attendees_csv_upload().
     $course_name = get_field('training_name', $course_id) ?: get_the_title($course_id);
 	//get the center (group) applied to the course:
 	$group_terms = wp_get_post_terms($course_id, 'group');
@@ -1776,8 +1895,8 @@ function send_certificates_via_ajax() {
             'current_details' => $current_details
         );
         
-        if (!$send_result && isset($error_message)) {
-            $response_data['warning'] = $error_message;
+        if (!$send_result) {
+            $response_data['warning'] = $current_details;
         }
         
         wp_send_json_success($response_data);
@@ -1820,6 +1939,8 @@ function send_certificates_via_ajax() {
 add_action('wp_ajax_upload_attendees_csv', 'handle_attendees_csv_upload');
 
 function handle_attendees_csv_upload() {
+    check_ajax_referer('cert_gen_ajax', 'nonce');
+
     if (!current_user_can('manage_certificates')) {
         wp_send_json_error('Insufficient permissions');
         return;
@@ -1886,6 +2007,7 @@ function handle_attendees_csv_upload() {
     $ches_index = array_search('attendee_ches', $headers);
 
     $attendees = array();
+    $skipped   = array();
     // Start from index 1 to skip headers
     for ($i = 1; $i < count($rows); $i++) {
         $row = str_getcsv($rows[$i]);
@@ -1895,15 +2017,31 @@ function handle_attendees_csv_upload() {
             $hours = ($hours_index !== false && isset($row[$hours_index])) ? trim($row[$hours_index]) : '';
             $credentials = ($credentials_index !== false && isset($row[$credentials_index])) ? trim($row[$credentials_index]) : '';
             $ches = ($ches_index !== false && isset($row[$ches_index])) ? trim($row[$ches_index]) : '';
-            
-            if (!empty($name) && filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                $attendees[] = array(
-                    'attendee' => $name,
-                    'attendee_email_address' => $email,
-                    'attendee_hours' => $hours,
-                    'attendee_credentials' => $credentials,
-                    'attendee_ches' => $ches
-                );
+
+            if (empty($name)) {
+                continue; // Skip rows with no name entirely
+            }
+
+            // Import every row that has a name, even if the email looks bad.
+            // Bad emails are flagged with certificate_status = 'invalid_format' so
+            // they appear in the UI and can be corrected, rather than disappearing
+            // silently. The send handler will skip them at send time with a proper
+            // error status.
+            $email_ok = !empty($email) && filter_var($email, FILTER_VALIDATE_EMAIL);
+
+            $attendees[] = array(
+                'attendee'                   => $name,
+                'attendee_email_address'     => $email,
+                'attendee_hours'             => $hours,
+                'attendee_credentials'       => $credentials,
+                'attendee_ches'              => $ches,
+                // Pre-flag bad emails so they're visible immediately after import
+                'certificate_status'         => $email_ok ? '' : 'invalid_format',
+            );
+
+            if (!$email_ok) {
+                $skipped[] = $name . ' (' . $email . ')';
+                error_log("CSV import: invalid email for {$name}: {$email}");
             }
         }
     }
@@ -1915,10 +2053,17 @@ function handle_attendees_csv_upload() {
 
     update_field('attendees', $attendees, $course_id);
 
-    wp_send_json_success(array(
-        'count' => count($attendees),
-        'course_name' => get_field('training_name', $course_id) ?: get_the_title($course_id)
-    ));
+    $response = array(
+        'count'       => count($attendees),
+        'course_name' => get_field('training_name', $course_id) ?: get_the_title($course_id),
+    );
+
+    if (!empty($skipped)) {
+        $response['flagged_count']   = count($skipped);
+        $response['flagged_message'] = count($skipped) . ' attendee(s) imported with invalid email addresses and flagged — please correct before sending: ' . implode('; ', $skipped);
+    }
+
+    wp_send_json_success($response);
 }
 
 // AJAX handler for getting course attendees
@@ -1963,6 +2108,8 @@ function get_taxonomy_terms_via_ajax() {
 }
 
 function get_course_attendees_via_ajax() {
+    check_ajax_referer('cert_gen_ajax', 'nonce');
+
     $course_id = intval($_POST['course_id']);
     $status_filter = isset($_POST['status_filter']) ? sanitize_text_field($_POST['status_filter']) : 'all';
     
@@ -1989,12 +2136,18 @@ function get_course_attendees_via_ajax() {
     // Collect attendees with their original indices
     $formatted_attendees = array();
     foreach ($attendees as $index => $attendee) {
-        $status = isset($attendee['certificate_status']) ? $attendee['certificate_status'] : 'pending';
-        
-        // Update statistics
+        // Normalise the raw value before comparing. ACF returns boolean false —
+        // not '' and not an absent key — for a repeater subfield that was never
+        // populated, which is the shape left behind by imports predating v1.8.0.
+        // Casting to string collapses false/null to '' so the strict comparisons
+        // below behave for every historical row shape.
+        $status = isset($attendee['certificate_status']) ? (string) $attendee['certificate_status'] : '';
+
+        // Update statistics — treat blank/empty status as pending. Freshly
+        // CSV-imported attendees have '' here, not 'pending'.
         if ($status === 'sent') {
             $stats['sent']++;
-        } elseif ($status === 'pending') {
+        } elseif ($status === 'pending' || $status === '') {
             $stats['pending']++;
         } else {
             $stats['failed']++;
@@ -2010,11 +2163,14 @@ function get_course_attendees_via_ajax() {
             $sent_date = isset($attendee['successfully_sent_on']) ? $attendee['successfully_sent_on'] : '';
             $include_attendee = empty($sent_date);
         } elseif ($status_filter === 'failed') {
-            // "Failed" includes all non-sent, non-pending statuses
-            $include_attendee = ($status !== 'sent' && $status !== 'pending');
+            // "Failed" includes all non-sent, non-pending statuses.
+            // Blank status is treated as pending (freshly imported, never sent).
+            $include_attendee = ($status !== 'sent' && $status !== 'pending' && $status !== '');
         } else {
-            // Exact match for specific status
-            $include_attendee = ($status === $status_filter);
+            // Exact match for specific status.
+            // Blank certificate_status means never-sent (equivalent to 'pending').
+            $effective_status = ($status === '') ? 'pending' : $status;
+            $include_attendee = ($effective_status === $status_filter);
         }
         
         if ($include_attendee) {
@@ -2107,15 +2263,15 @@ function get_current_user_attc_groups( $user_id = null ) {
 }
 
 // Function to get matching role mappings
+// Returns a flat, numerically-indexed array of taxonomy term slugs for the current user.
 function get_matching_role_mappings($user_groups, $role_group_mapping) {
-    $matching_mappings = array();
-    
-    // Extract metagroup_ids from user groups
+    $matching_slugs = array();
+
     foreach ($user_groups as $group) {
         if (isset($group->metagroup_id) && isset($role_group_mapping[$group->metagroup_id])) {
-            $matching_mappings[$group->metagroup_id] = $role_group_mapping[$group->metagroup_id];
+            $matching_slugs[] = $role_group_mapping[$group->metagroup_id];
         }
     }
-    
-    return $matching_mappings;
+
+    return $matching_slugs;
 }
