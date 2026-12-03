@@ -1,0 +1,37 @@
+Change Log
+=============================
+v1.9.0
+Usage tracking and billing reports. Base: v1.8.0.
+
+- NEW: Usage Reports admin page (Certificate Generator > Usage Reports, slug
+  certificate-generator-usage). Administrators only (manage_options).
+  - Filters: start/end date, organization, training, sender role, sender, with quick
+    date-range presets.
+  - Summary: certificates sent, first-time sends, resends, failed sends and success
+    rate, unique recipients, trainings, credit hours.
+  - Breakdowns by organization, training, month and sender; each row drills down.
+  - Paginated send log of every attempt, with resend and imported-record tags.
+  - CSV exports (organization summary, training summary, full log). UTF-8 BOM for
+    Excel; cells starting with = + - @ are escaped against formula injection.
+- NEW: Every send attempt is logged to the table {prefix}ccg_certificate_log, recording:
+  - the time
+  - the training, its date and its organization (first term of the configured
+    filtering taxonomy)
+  - the sender, their login and their mapped role
+  - the attendee's name, email and hours
+  - the status and details
+  - a resend flag (set when an earlier successful send exists for the same training
+    and email).
+  Logged from send_certificates_via_ajax() on success, validation failure and send
+  failure.
+- Billing definitions: "first-time" is the first successful send to an email for a
+  training; later sends are resends. Credit hours count first-time sends only.
+- NEW: One-time backfill on the first admin request after upgrade. Imports one row per
+  attendee that has successfully_sent_on set (source = backfill, no sender). Only the
+  latest send per attendee survives in ACF, so earlier resends cannot be recovered.
+  Recorded in option ccg_usage_backfilled; the table version is in ccg_usage_db_version.
+
+Known issues carried over (not changed in this release):
+- send_certificates_via_ajax() reads the 'group' taxonomy rather than the configured
+  filtering taxonomy, so {course_administrator} can be blank in emails.
+- The send and get-attendees AJAX handlers check a nonce but not a capability.

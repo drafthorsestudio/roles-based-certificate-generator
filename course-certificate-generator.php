@@ -3,7 +3,7 @@
 Plugin Name: Course Certificate Generator
 Plugin URI: https://kcwebprogrammers.com/plugins/
 Description: Generate and email course completion certificates for custom post type "training".
-Version: 1.8.0
+Version: 1.9.0
 Author: KC Web Programmers
 Author URI: https://kcwebprogrammers.com/
 License: GPL2
@@ -13,6 +13,9 @@ License: GPL2
 if (!defined('ABSPATH')) {
     exit;
 }
+
+// Usage tracking log and the admin-only Usage Reports page.
+require_once plugin_dir_path(__FILE__) . 'includes/usage-reports.php';
 
 function log_memory_usage($location) {
     $memory_usage = memory_get_usage(true);
@@ -1771,6 +1774,7 @@ function send_certificates_via_ajax() {
         
         // Update status in ACF repeater using original index
         update_attendee_certificate_status($course_id, $original_index, $validation_status, $email_validation_error);
+        ccg_usage_log_attempt($course_id, $attendee, $validation_status, $email_validation_error);
         
         // Track validation failure
         $failed_emails = get_transient('cert_failed_' . $course_id) ?: array();
@@ -1843,6 +1847,7 @@ function send_certificates_via_ajax() {
     if ($send_result) {
         // Success - update status to 'sent'
         update_attendee_certificate_status($course_id, $original_index, 'sent', 'Certificate sent successfully');
+        ccg_usage_log_attempt($course_id, $attendee, 'sent');
         $current_status = 'sent';
         $current_details = 'Certificate sent successfully';
     } else {
@@ -1854,6 +1859,7 @@ function send_certificates_via_ajax() {
         
         $error_status = parse_email_error_to_status($error_message);
         update_attendee_certificate_status($course_id, $original_index, $error_status, $error_message);
+        ccg_usage_log_attempt($course_id, $attendee, $error_status, $error_message);
         
         error_log($error_message);
         
